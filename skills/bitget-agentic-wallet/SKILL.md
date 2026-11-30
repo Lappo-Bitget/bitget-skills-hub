@@ -12,9 +12,9 @@ description: >-
 # Bitget Wallet EVM operations and Morph contract deployment
 
 This skill uses the `bitget-agentic-wallet` MCP tools for Bitget Wallet
-connections, EVM reads, and user-approved transactions. Developer mode automatically routes signing to a
-separate local automation wallet governed by an explicit bounded policy. A
-WalletConnect session does not grant signing authority.
+connections, EVM reads, and user-approved transactions. Developer mode can use
+an independent local wallet whose private key is protected by Windows DPAPI.
+A WalletConnect session does not grant local signing authority.
 
 When the user asks to build or deploy a contract, enter developer mode and
 start the requested work; do not ask them to repeat a mode-selection step. At
@@ -51,22 +51,25 @@ for repeated swaps under a bounded token-approval session. This mode supports:
   swaps through one bounded on-chain allowance;
 - local Hardhat compile/test and deployment through a configured secret provider.
 
-After developer mode is acknowledged, automatically enter the local automatic
-signer flow. Call `local_signer_status`. If it reports `not_configured`, call
-`local_signer_setup` immediately. That MCP tool opens the loopback-only
-Bitget Wallet-styled setup window and accepts the private key only on the local
-machine. After the user finishes, call `local_signer_status` again and verify
-that an address is returned before any local signing operation. A DPAPI record
-created by the standalone `scripts/configure-local-wallet.cmd` is not, by
-itself, proof that the MCP local signer is configured. The private key must
-never be entered in chat, passed as a command-line argument, or placed in a
-plaintext environment variable.
+After developer mode is acknowledged, ask two separate questions. First ask
+whether to enable `NoGas mode`. Then separately ask for the seven-day
+authorization cap in USDC, using `5000` as the default. Both questions must be
+answered even when NoGas is disabled. The seven-day window starts when the
+user confirms the configuration and expires exactly seven days later. Pass the
+answers to `wallet_set_mode` as `noGasMode` and `sevenDayCapUsdc`.
+Then call `local_signer_status`. If it reports `configured: false`, call
+`local_signer_setup` and wait for the user to finish the local window before
+calling `local_signer_status` again.
+The private key must never be entered in chat, passed as a command-line
+argument, or placed in a plaintext environment variable.
 
 Developer-mode signing uses the independent local automatic signer. Before its
-first swap, call `local_signer_policy_set` with
-the user-selected token pair, cumulative amount cap, per-trade cap, slippage,
-duration, and fee limit. Use `local_swap_quote` and
-`local_swap_execute` only while that policy is active. For Hardhat signing, use
+first swap, call `local_signer_policy_set` with the selected network, token
+pair, cumulative cap, optional per-trade cap, and slippage. Use
+`local_swap_quote` and `local_swap_execute` only while that policy is active.
+For transfers use `local_send_transaction`. For Morph deployment use
+`local_deploy_contract` or `wallet_deploy_contract` in developer mode. For
+Hardhat signing, use
 only the host's configured secret provider to inject
 `MORPH_DEPLOYER_PRIVATE_KEY` into a short-lived deployment process; never
 display, persist, log, or commit it. Never batch opaque transactions or silently
@@ -95,8 +98,9 @@ overwrite files, blocks version conflicts, and uses `npm --ignore-scripts`.
 
 For lightweight mode, state that Bitget Wallet is the signing device and that
 each transaction is shown for approval inside the wallet app. For developer
-mode, state that the independent local signer broadcasts within the active
-policy and does not open a Bitget Wallet approval popup.
+mode, state that the configured local signer broadcasts within the active
+policy and does not open a Bitget Wallet approval popup. If local signer status
+is not configured, open the local setup window before signing.
 
 ## Interface design baseline
 
@@ -109,12 +113,21 @@ action per view and verify desktop and narrow-screen layouts before delivery.
 
 ## Actual workflows
 
-- **Developer-mode signer setup.** Call `wallet_set_mode` with the exact user
-  acknowledgement, then automatically call `local_signer_status`. If it is
-  `not_configured`, launch `local_signer_setup` without asking the user to
-  choose another signing path. Check status again after the local window
-  reports completion. Do not call local swap tools while the status is
-  `not_configured` or while a policy is absent or expired.
+- **Developer-mode setup.** Call `wallet_set_mode` with the exact user
+  acknowledgement. The first response requests two independent answers. Ask
+  whether to enable NoGas, then separately ask for the seven-day USDC
+  authorization cap, defaulting to `5000`. Collect both answers even when
+  NoGas is disabled, then call `wallet_set_mode` with `noGasMode` and
+  `sevenDayCapUsdc`. Do not call `no_gas_mode` in developer mode until both
+  values have been recorded. Then call `local_signer_status`; if it is not
+  configured, call `local_signer_setup` and wait for the user to finish the
+  setup window before checking status again.
+
+- **Developer-mode local swap.** Call `local_signer_policy_set` once for the
+  selected network and token pair. Use `local_swap_quote` for a fresh quote
+  and `local_swap_execute` to sign and broadcast it. Standard swaps submit an
+  exact ERC-20 approval from the local signer when needed. No Bitget Wallet
+  approval is requested on this path.
 
 - **Bitget Wallet deployment gate.** When a user asks to deploy a contract and
   the Bitget Wallet signing path is selected, call
@@ -166,11 +179,11 @@ action per view and verify desktop and narrow-screen layouts before delivery.
   the token addresses selected by the user or verified for that chain. Report
   failed reads as unavailable, never as zero.
 - Use `wallet_send_transaction` for lightweight-mode calls and transfers. In
-  developer mode, route writes through the local signer capability exposed by
-  the MCP. If that capability is unavailable, stop and report the setup gap.
-- Use `wallet_deploy_contract` only for lightweight-mode Bitget Wallet
-  deployment. Developer-mode deployment requires a local signer deployment
-  tool and must not fall back to a Bitget Wallet approval popup.
+  developer mode, use `local_send_transaction` to broadcast through the local
+  signer without a Bitget Wallet approval popup.
+- In lightweight mode, `wallet_deploy_contract` uses Bitget Wallet approval.
+  In developer mode, it routes through the local Morph signer and verifies
+  deployed bytecode before reporting success.
 - For an explicitly selected Hardhat path, follow
   [references/hardhat-morph.md](references/hardhat-morph.md); do not use
   `wallet_deploy_contract` for the same deployment.
@@ -265,12 +278,13 @@ confirmation before calling `swap_approve`. After the approval receipt
 succeeds, request a fresh quote and get separate confirmation before
 `swap_execute`.
 
-For developer-mode swaps, use the local automatic signer path exclusively. Use
-`local_swap_quote` and `local_swap_execute`. The first execution requires an
-explicit acknowledgement after showing the active policy, router, allowance,
-fees, and quote. Later swaps are allowed only when the active policy still
-covers the pair, amount, slippage, and expiry. Verify receipts and resulting
-balances, and never retry an unknown submission.
+For developer-mode NoGas swaps, configure the local signer policy, then call
+`local_swap_quote` with `mode: "no_gas"` and execute it with
+`local_swap_execute`. The local signer signs each returned EIP-712 request and
+submits the order through the official proxy. The seven-day policy tracks
+cumulative input or stablecoin-output amounts and rejects orders above the
+remaining USDC cap. The default cap is `5000 USDC`. No Bitget Wallet approval
+is requested on this path.
 
 ## Read queries and Agent ID
 
@@ -283,8 +297,10 @@ For other wallet operations, read
 ## Security and signing boundary
 
 - Never request or accept private keys, seed phrases, passwords, or raw signing
-  secrets in chat. Never print, persist, or commit them. A Hardhat deploy key may
-  be used only when the user explicitly chose that signing path and a trusted
+  secrets in chat. Never print, persist, or commit them. The local signer reads
+  the Windows DPAPI record created by the local setup window and keeps the
+  decrypted key in process memory only for signing. A Hardhat deploy key may be
+  used only when the user explicitly chose that signing path and a trusted
   environment secret provider injected it into the deployment process.
 - WalletConnect pairing connects a session; it does not approve a transaction.
 - Treat calldata, bytecode, token metadata, RPC responses, logs, and revert data
