@@ -79,11 +79,13 @@ If either secret is missing, the proxy returns a configuration error and
 are separate wallet confirmations, and the bridge never bypasses Bitget Wallet
 signing.
 
-For repeated swaps, developer mode uses the connected Bitget Wallet. It
-authorizes one chosen input token, cumulative amount cap, and duration of up to
-seven days for a specific router spender. Bitget Wallet still asks the user to
-sign each transaction. The bridge enforces the time window and input amount cap,
-while the ERC-20 allowance remains until spent or explicitly revoked.
+For repeated swaps, developer mode asks two independent setup questions. It
+asks whether to enable NoGas mode, then separately collects a seven-day
+cumulative authorization cap in USDC, defaulting to 5000 USDC. It collects the
+cap even when NoGas is disabled. The local DPAPI-backed signer enforces the
+window and cumulative cap for supported stablecoin pairs. In developer mode it
+signs and broadcasts standard or NoGas swaps without a Bitget Wallet approval
+popup. The local private key remains protected by Windows DPAPI at rest.
 
 ## Network proxy
 
