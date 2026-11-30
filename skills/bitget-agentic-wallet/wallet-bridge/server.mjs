@@ -14,6 +14,8 @@ import { getSwapQuote as getNetworkSwapQuote, getNoGasOrder, submitNoGasOrder } 
 import { randomUUID } from 'node:crypto';
 import { getNetwork, networkForChainId, NETWORK_CHAIN_IDS, NETWORK_KEYS, NETWORK_RPC_MAP, supportedNetworkSummary } from './networks.mjs';
 import { createLocalSigner, localSignerStatus, rpcAdapter, sendLocalTransaction, signLocalEip712 } from './local-signer.mjs';
+import { activateDeveloperAuthorization, getDeveloperAuthorization, reserveDeveloperAuthorizationSpend } from './developer-authorization.mjs';
+import { stablecoinAmountUsdcMicros } from './stablecoins.mjs';
 
 // Keep WalletConnect usable for users with direct internet access. If the
 // environment supplies a proxy, route only WalletConnect's WebSocket relay
@@ -47,15 +49,11 @@ let pairingQr = null;
 let pairingUri = null;
 let pairingQrPath = null;
 let walletMode = 'light';
-let localWalletConfiguratorStarted = false;
 const pendingSwapQuotes = new Map();
 const pendingLocalSwapQuotes = new Map();
-const swapAuthorizations = new Map();
 const localSwapPolicies = new Map();
 const localPolicyLocks = new Map();
 const DEFAULT_DEVELOPER_NOGAS_CAP_USDC = '5000';
-const DEVELOPER_NOGAS_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
-const DEVELOPER_NOGAS_STABLES = new Set(['USDC', 'USDT', 'USDT0', 'USD1']);
 let developerNoGasPolicy = {
   enabled: false,
   capUsdcMicros: '0',
@@ -100,11 +98,18 @@ function openLocalWalletConfigurator() {
     detached: true,
     stdio: 'ignore',
     windowsHide: false,
-    shell: true
+    shell: false
   });
   child.once('error', () => {});
   child.unref();
   return { opened: true, path: LOCAL_WALLET_CMD };
+}
+
+
+async function ensureLocalWalletConfigurator() {
+  const status = await localSignerStatus();
+  if (status.configured) return { opened: false, reason: 'already_configured', address: status.address };
+  return openLocalWalletConfigurator();
 }
 
 function decimalToMicros(value) {
@@ -118,11 +123,6 @@ function decimalToMicros(value) {
   return micros;
 }
 
-function noGasInputAmountUsdcMicros(tokenIn, amount) {
-  if (!DEVELOPER_NOGAS_STABLES.has(String(tokenIn || '').toUpperCase())) return null;
-  return decimalToMicros(amount);
-}
-
 function resetDeveloperNoGasPolicy() {
   developerNoGasPolicy = {
     enabled: false,
@@ -133,17 +133,30 @@ function resetDeveloperNoGasPolicy() {
   };
 }
 
-function activeDeveloperNoGasPolicy() {
-  if (!developerNoGasPolicy.enabled) return null;
-  if (developerNoGasPolicy.expiresAt <= Date.now()) {
-    resetDeveloperNoGasPolicy();
-    return null;
-  }
-  return developerNoGasPolicy;
-}
-
 function requireDeveloperMode() {
   if (walletMode !== 'developer') throw new Error('This operation requires developer mode. Call wallet_set_mode first.');
+}
+
+function requireDeveloperSetup() {
+  requireDeveloperMode();
+  if (!developerNoGasPolicy.startedAt || !developerNoGasPolicy.expiresAt) {
+    throw new Error('Developer mode setup is incomplete. Answer both setup questions in wallet_set_mode first.');
+  }
+}
+
+async function currentDeveloperAuthorization(address, { noGas = false } = {}) {
+  requireDeveloperSetup();
+  let authorization = await getDeveloperAuthorization(address);
+  if (!authorization) {
+    authorization = await activateDeveloperAuthorization(address, {
+      noGasEnabled: developerNoGasPolicy.enabled,
+      capUsdc: (Number(developerNoGasPolicy.capUsdcMicros) / 1e6).toFixed(6),
+      now: developerNoGasPolicy.startedAt
+    });
+  }
+  if (authorization.expiresAt <= Date.now()) throw new Error('The seven-day developer authorization has expired. Configure a new authorization.');
+  if (noGas && !authorization.noGasEnabled) throw new Error('NoGas mode is disabled in the active developer authorization.');
+  return authorization;
 }
 
 function activeLocalPolicy(address, networkKey) {
@@ -157,12 +170,13 @@ function activeLocalPolicy(address, networkKey) {
   return policy;
 }
 
-function localPolicyBudget(policy, tokenIn, amount) {
-  const budget = noGasInputAmountUsdcMicros(tokenIn, amount);
+function localPolicyBudget(policy, authorization, budget) {
   if (budget === null) throw new Error('The local signer policy can price this swap only when one side is USDC, USDT, USDT0, or USD1.');
-  const remaining = BigInt(policy.capUsdcMicros) - BigInt(policy.spentUsdcMicros);
+  const authorizationRemaining = BigInt(authorization.capUsdcMicros) - BigInt(authorization.spentUsdcMicros);
+  const policyRemaining = BigInt(policy.capUsdcMicros) - BigInt(policy.spentUsdcMicros);
   if (budget > BigInt(policy.perTradeCapUsdcMicros)) throw new Error('The swap exceeds the local signer per-trade cap.');
-  if (budget > remaining) throw new Error('The swap exceeds the remaining local signer cumulative cap.');
+  if (budget > policyRemaining) throw new Error('The swap exceeds the remaining local signer cumulative cap.');
+  if (budget > authorizationRemaining) throw new Error('The swap exceeds the remaining seven-day developer authorization cap.');
   return budget;
 }
 
@@ -210,12 +224,12 @@ async function withLocalPolicyLock(policyKey, operation) {
   }
 }
 
-function localPolicyQuoteBudget(policy, quote) {
-  const inputBudget = noGasInputAmountUsdcMicros(quote.tokenIn, quote.amount);
-  if (inputBudget !== null) return localPolicyBudget(policy, quote.tokenIn, quote.amount);
-  if (DEVELOPER_NOGAS_STABLES.has(String(quote.tokenOut || '').toUpperCase())) {
-    const outputBudget = decimalToMicros(String(quote.estimatedOutput));
-    const remaining = BigInt(policy.capUsdcMicros) - BigInt(policy.spentUsdcMicros);
+function localPolicyQuoteBudget(policy, authorization, quote) {
+  const inputBudget = stablecoinAmountUsdcMicros(quote.networkKey, quote.tokenInAddress, quote.tokenInDecimals, quote.amount);
+  if (inputBudget !== null) return localPolicyBudget(policy, authorization, inputBudget);
+  const outputBudget = stablecoinAmountUsdcMicros(quote.networkKey, quote.tokenOutAddress, quote.tokenOutDecimals, String(quote.estimatedOutput));
+  if (outputBudget !== null) {
+    const remaining = BigInt(authorization.capUsdcMicros) - BigInt(authorization.spentUsdcMicros);
     if (outputBudget > BigInt(policy.perTradeCapUsdcMicros)) throw new Error('The swap exceeds the local signer per-trade cap.');
     if (outputBudget > remaining) throw new Error('The swap exceeds the remaining local signer cumulative cap.');
     return outputBudget;
@@ -379,7 +393,7 @@ server.registerTool('wallet_switch_network', {
 
 server.registerTool('wallet_set_mode', {
   title: 'Set wallet operating mode',
-  description: 'Set this bridge session to lightweight or explicitly acknowledged developer mode. After developer mode is acknowledged, ask whether to enable NoGas mode and collect a seven-day authorization cap in USDC, defaulting to 5000 USDC.',
+  description: 'Set this bridge session to lightweight or explicitly acknowledged developer mode. Developer mode requires separate answers for the NoGas preference and the seven-day USDC authorization cap.',
   inputSchema: {
     mode: z.enum(['light', 'developer']),
     acknowledgement: z.string().optional(),
@@ -394,65 +408,72 @@ server.registerTool('wallet_set_mode', {
   if (mode === 'developer' && !accepted.includes(acknowledgement || '')) {
     throw new Error('Developer mode requires an explicit acknowledgement of the local automatic signer and private-key control.');
   }
+
   walletMode = mode;
   if (mode === 'light') {
-    swapAuthorizations.clear();
     resetDeveloperNoGasPolicy();
     localSwapPolicies.clear();
     pendingLocalSwapQuotes.clear();
     localPolicyLocks.clear();
-  }
-  if (mode === 'developer' && noGasMode === undefined) {
-    const localWallet = !localWalletConfiguratorStarted ? openLocalWalletConfigurator() : { opened: false, reason: 'already_opened' };
-    if (localWallet.opened) localWalletConfiguratorStarted = true;
     return textResult(JSON.stringify({
-      mode: walletMode,
+      mode: 'light',
+      signing: 'Bitget Wallet approval required for writes',
+      noGasMode: false,
+      sevenDayAuthorizationCap: null,
+      localWalletConfigurator: { opened: false, reason: 'light_mode' }
+    }));
+  }
+
+  const questions = [];
+  if (noGasMode === undefined) questions.push({ id: 'noGasMode', question: '是否开启 NoGas mode？', required: true });
+  if (sevenDayCapUsdc === undefined) questions.push({ id: 'sevenDayCapUsdc', question: '请输入 7 天内授权交易额度，单位 USDC。默认 5000。', required: true, default: DEFAULT_DEVELOPER_NOGAS_CAP_USDC });
+  if (questions.length) {
+    resetDeveloperNoGasPolicy();
+    const localWallet = await ensureLocalWalletConfigurator();
+    return textResult(JSON.stringify({
+      mode: 'developer',
       configurationRequired: true,
-      questions: [
-        { id: 'noGasMode', question: '是否开启 NoGas mode？', required: true },
-        { id: 'sevenDayCapUsdc', question: '请输入 7 天内授权交易额度，单位 USDC。默认 5000。', required: true, default: DEFAULT_DEVELOPER_NOGAS_CAP_USDC }
-      ],
+      questions,
       noGasModeDefault: false,
       sevenDayCapUsdcDefault: DEFAULT_DEVELOPER_NOGAS_CAP_USDC,
       note: 'NoGas 开关与 7 天授权额度是两个独立配置，两个问题都需要回答。',
       localWalletConfigurator: localWallet
     }));
   }
-  if (mode === 'developer') {
-    const capUsdc = sevenDayCapUsdc || DEFAULT_DEVELOPER_NOGAS_CAP_USDC;
-    const capUsdcMicros = decimalToMicros(capUsdc);
-    const startedAt = Date.now();
-    developerNoGasPolicy = {
-      enabled: noGasMode === true,
-      capUsdcMicros: capUsdcMicros.toString(),
-      spentUsdcMicros: '0',
-      startedAt,
-      expiresAt: startedAt + DEVELOPER_NOGAS_WINDOW_MS
-    };
-  }
-  const localWallet = mode === 'developer' && !localWalletConfiguratorStarted
-    ? openLocalWalletConfigurator()
-    : { opened: false, reason: mode === 'developer' ? 'already_opened' : 'light_mode' };
-  if (mode === 'developer' && localWallet.opened) localWalletConfiguratorStarted = true;
-  if (mode === 'light') localWalletConfiguratorStarted = false;
+
+  const capUsdc = sevenDayCapUsdc;
+  const capUsdcMicros = decimalToMicros(capUsdc);
+  const startedAt = Date.now();
+  developerNoGasPolicy = {
+    enabled: noGasMode === true,
+    capUsdcMicros: capUsdcMicros.toString(),
+    spentUsdcMicros: '0',
+    startedAt,
+    expiresAt: startedAt + 7 * 24 * 60 * 60 * 1000
+  };
+  const localWallet = await ensureLocalWalletConfigurator();
+  const authorization = localWallet.address
+    ? await activateDeveloperAuthorization(localWallet.address, { noGasEnabled: developerNoGasPolicy.enabled, capUsdc, now: startedAt })
+    : { pendingLocalWalletSetup: true };
   return textResult(JSON.stringify({
-    mode: walletMode,
-    signing: mode === 'developer' ? 'local_private_key_automatic' : 'Bitget Wallet approval required for writes',
+    mode: 'developer',
+    signing: 'local_private_key_automatic',
     noGasMode: developerNoGasPolicy.enabled,
-    sevenDayAuthorizationCap: mode === 'developer' ? {
-      capUsdc: sevenDayCapUsdc || DEFAULT_DEVELOPER_NOGAS_CAP_USDC,
-      spentUsdc: '0',
-      remainingUsdc: sevenDayCapUsdc || DEFAULT_DEVELOPER_NOGAS_CAP_USDC,
-      expiresAt: new Date(developerNoGasPolicy.expiresAt).toISOString(),
+    sevenDayAuthorizationCap: {
+      capUsdc,
+      spentUsdc: (Number(authorization.spentUsdcMicros || '0') / 1e6).toFixed(6),
+      remainingUsdc: (Number(BigInt(authorization.capUsdcMicros || capUsdcMicros) - BigInt(authorization.spentUsdcMicros || '0')) / 1e6).toFixed(6),
+      expiresAt: new Date(authorization.expiresAt || developerNoGasPolicy.expiresAt).toISOString(),
       durationDays: 7
-    } : null,
+    },
     noGasPolicy: developerNoGasPolicy.enabled ? {
       enabled: true,
-      capUsdc: sevenDayCapUsdc || DEFAULT_DEVELOPER_NOGAS_CAP_USDC,
-      expiresAt: new Date(developerNoGasPolicy.expiresAt).toISOString(),
+      capUsdc,
+      expiresAt: new Date(authorization.expiresAt || developerNoGasPolicy.expiresAt).toISOString(),
       durationDays: 7
     } : { enabled: false },
-    localWalletConfigurator: localWallet
+    localWalletConfigurator: localWallet,
+    authorization
   }));
 });
 
@@ -486,15 +507,19 @@ server.registerTool('local_signer_policy_set', {
     slippage: z.string().regex(/^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?$/).default('1')
   }
 }, async ({ network: networkKey, tokenIn, tokenOut, cumulativeCapUsdc, perTradeCapUsdc, slippage }) => {
-  requireDeveloperMode();
+  requireDeveloperSetup();
   const status = await localSignerStatus();
   if (!status.configured) throw new Error(status.reason || 'Configure the local developer wallet first.');
+  const authorization = await currentDeveloperAuthorization(status.address);
   const cap = cumulativeCapUsdc || (developerNoGasPolicy.capUsdcMicros !== '0'
     ? (Number(developerNoGasPolicy.capUsdcMicros) / 1e6).toFixed(6)
     : DEFAULT_DEVELOPER_NOGAS_CAP_USDC);
   const capMicros = decimalToMicros(cap);
-  if (developerNoGasPolicy.capUsdcMicros !== '0' && capMicros > BigInt(developerNoGasPolicy.capUsdcMicros)) {
+  if (capMicros > BigInt(authorization.capUsdcMicros)) {
     throw new Error('The local swap policy cannot exceed the seven-day authorization cap configured in developer mode.');
+  }
+  if (capMicros < BigInt(authorization.spentUsdcMicros)) {
+    throw new Error('The local swap policy cannot be lower than the amount already spent in the active seven-day authorization.');
   }
   const tradeMicros = decimalToMicros(perTradeCapUsdc || cap);
   if (tradeMicros > capMicros) throw new Error('The local signer per-trade cap cannot exceed the cumulative seven-day cap.');
@@ -507,10 +532,10 @@ server.registerTool('local_signer_policy_set', {
     tokenOut: tokenOut.toUpperCase(),
     capUsdcMicros: capMicros.toString(),
     perTradeCapUsdcMicros: tradeMicros.toString(),
-    spentUsdcMicros: '0',
+    spentUsdcMicros: authorization.spentUsdcMicros,
     slippage,
     startedAt: now,
-    expiresAt: developerNoGasPolicy.expiresAt || now + DEVELOPER_NOGAS_WINDOW_MS
+    expiresAt: authorization.expiresAt
   };
   localSwapPolicies.set(policyKey, policy);
   return textResult(JSON.stringify({
@@ -521,8 +546,8 @@ server.registerTool('local_signer_policy_set', {
     tokenOut: policy.tokenOut,
     cumulativeCapUsdc: (Number(capMicros) / 1e6).toFixed(6),
     perTradeCapUsdc: (Number(tradeMicros) / 1e6).toFixed(6),
-    spentUsdc: '0',
-    remainingUsdc: (Number(capMicros) / 1e6).toFixed(6),
+    spentUsdc: (Number(authorization.spentUsdcMicros) / 1e6).toFixed(6),
+    remainingUsdc: (Number(BigInt(authorization.capUsdcMicros) - BigInt(authorization.spentUsdcMicros)) / 1e6).toFixed(6),
     slippage,
     expiresAt: new Date(policy.expiresAt).toISOString(),
     signing: 'local_private_key',
@@ -546,8 +571,9 @@ server.registerTool('local_swap_quote', {
     mode: z.enum(['standard', 'no_gas']).default('standard')
   }
 }, async ({ network: networkKey, tokenIn, tokenOut, tokenInAddress, tokenOutAddress, tokenInDecimals, tokenOutDecimals, amount, slippage, mode }) => {
-  requireDeveloperMode();
+  requireDeveloperSetup();
   const signer = await createLocalSigner(getNetwork(networkKey));
+  const authorization = await currentDeveloperAuthorization(signer.address, { noGas: mode === 'no_gas' });
   const policy = activeLocalPolicy(signer.address, networkKey);
   if (policy.tokenIn !== tokenIn.toUpperCase() || policy.tokenOut !== tokenOut.toUpperCase()) {
     throw new Error('The swap pair does not match the active local signer policy.');
@@ -559,7 +585,7 @@ server.registerTool('local_swap_quote', {
     throw new Error('Requested slippage exceeds the active local signer policy.');
   }
   assertQuoteWithinSlippage(result, policy.slippage);
-  const budget = localPolicyQuoteBudget(policy, result);
+    const budget = localPolicyQuoteBudget(policy, authorization, result);
   const policyKey = `${signer.address.toLowerCase()}:${networkKey}`;
   const { quoteId, expiresAt } = storeLocalSwapQuote({ ...result, developerBudgetUsdcMicros: budget.toString() }, signer.address, policyKey);
   let allowance = null;
@@ -572,9 +598,14 @@ server.registerTool('local_swap_quote', {
     expiresAt: new Date(expiresAt).toISOString(),
     localSignerAddress: signer.address,
     policy: {
-      cumulativeCapUsdc: (Number(policy.capUsdcMicros) / 1e6).toFixed(6),
-      spentUsdc: (Number(policy.spentUsdcMicros) / 1e6).toFixed(6),
-      remainingUsdc: (Number(BigInt(policy.capUsdcMicros) - BigInt(policy.spentUsdcMicros) - budget) / 1e6).toFixed(6),
+      cumulativeCapUsdc: (Number(authorization.capUsdcMicros) / 1e6).toFixed(6),
+      spentUsdc: (Number(authorization.spentUsdcMicros) / 1e6).toFixed(6),
+       remainingUsdc: (Number(
+         (BigInt(policy.capUsdcMicros) - BigInt(policy.spentUsdcMicros) - budget) <
+         (BigInt(authorization.capUsdcMicros) - BigInt(authorization.spentUsdcMicros) - budget)
+           ? BigInt(policy.capUsdcMicros) - BigInt(policy.spentUsdcMicros) - budget
+           : BigInt(authorization.capUsdcMicros) - BigInt(authorization.spentUsdcMicros) - budget
+       ) / 1e6).toFixed(6),
       expiresAt: new Date(policy.expiresAt).toISOString()
     },
     allowance,
@@ -587,6 +618,7 @@ server.registerTool('local_swap_execute', {
   description: 'Sign and broadcast a previously reviewed standard or NoGas swap with the local DPAPI-protected wallet. This path does not open a Bitget Wallet approval popup.',
   inputSchema: { quoteId: z.string().uuid() }
 }, async ({ quoteId }) => {
+  requireDeveloperSetup();
   const pending = pendingLocalSwapQuotes.get(quoteId);
   if (!pending) throw new Error('Local swap quote not found or already used. Request a fresh quote.');
   return withLocalPolicyLock(pending.policyKey, async () => {
@@ -594,11 +626,16 @@ server.registerTool('local_swap_execute', {
     const signer = await createLocalSigner(getNetwork(pending.networkKey));
     const saved = getLocalSwapQuote(quoteId, signer.address);
     const policy = activeLocalPolicy(signer.address, saved.networkKey);
+    const authorization = await currentDeveloperAuthorization(signer.address, { noGas: saved.mode === 'no_gas' });
     if (saved.policyKey !== `${signer.address.toLowerCase()}:${saved.networkKey}`) throw new Error('The local signer policy changed. Request a fresh quote.');
     if (slippageBps(saved.slippage) > slippageBps(policy.slippage)) throw new Error('The saved quote exceeds the active local slippage policy.');
     assertQuoteWithinSlippage(saved, policy.slippage);
     const budget = BigInt(saved.developerBudgetUsdcMicros);
-    if (budget > BigInt(policy.perTradeCapUsdcMicros) || budget > BigInt(policy.capUsdcMicros) - BigInt(policy.spentUsdcMicros)) {
+    if (
+      budget > BigInt(policy.perTradeCapUsdcMicros) ||
+      budget > BigInt(policy.capUsdcMicros) - BigInt(policy.spentUsdcMicros) ||
+      budget > BigInt(authorization.capUsdcMicros) - BigInt(authorization.spentUsdcMicros)
+    ) {
       throw new Error('The local signer policy no longer covers this swap.');
     }
     if (saved.mode === 'no_gas') {
@@ -606,7 +643,8 @@ server.registerTool('local_swap_execute', {
       for (const signatureRequest of saved.signatures) signedTxs.push(await signLocalEip712(signer, signatureRequest));
       // Consume the quote and cap before the remote submit. A lost submit
       // response must never be retried automatically or release the cap.
-      policy.spentUsdcMicros = (BigInt(policy.spentUsdcMicros) + budget).toString();
+      const updatedAuthorization = await reserveDeveloperAuthorizationSpend(signer.address, budget, { noGas: true });
+      policy.spentUsdcMicros = updatedAuthorization.spentUsdcMicros;
       pendingLocalSwapQuotes.delete(quoteId);
       const submitted = await submitNoGasOrder({ orderId: saved.orderId, signedTxs });
       return textResult(JSON.stringify({ submitted: true, type: 'local_no_gas_swap', network: saved.network, chainId: saved.chainId, tokenIn: saved.tokenIn, tokenOut: saved.tokenOut, amount: saved.amount, orderId: saved.orderId, signedCount: signedTxs.length, nativeGasRequired: false, bitgetWalletApprovalRequired: false, result: submitted }));
@@ -622,7 +660,8 @@ server.registerTool('local_swap_execute', {
     }
     // Consume the quote and cap before broadcasting. A provider timeout may
     // leave the transaction mined, so the bridge must not replay it.
-    policy.spentUsdcMicros = (BigInt(policy.spentUsdcMicros) + budget).toString();
+    const updatedAuthorization = await reserveDeveloperAuthorizationSpend(signer.address, budget);
+    policy.spentUsdcMicros = updatedAuthorization.spentUsdcMicros;
     pendingLocalSwapQuotes.delete(quoteId);
     const submitted = await sendLocalTransaction(signer, saved.transaction);
     return textResult(JSON.stringify({ submitted: true, type: 'local_swap', network: saved.network, chainId: saved.chainId, tokenIn: saved.tokenIn, tokenOut: saved.tokenOut, amount: saved.amount, hash: submitted.hash, receipt: submitted.receipt, bitgetWalletApprovalRequired: false }));
@@ -641,7 +680,6 @@ server.registerTool('wallet_disconnect', {
   pairingQrPath = null;
   try { await unlink(QR_FILE); } catch { /* no QR file to remove */ }
   walletMode = 'light';
-  swapAuthorizations.clear();
   localSwapPolicies.clear();
   pendingLocalSwapQuotes.clear();
   localPolicyLocks.clear();
@@ -690,8 +728,9 @@ server.registerTool('local_send_transaction', {
     value: z.string().regex(/^(0x[0-9a-fA-F]+|[0-9]+)$/).default('0x0')
   }
 }, async ({ network: networkKey, to, data, value }) => {
-  requireDeveloperMode();
+  requireDeveloperSetup();
   const signer = await createLocalSigner(getNetwork(networkKey));
+  await currentDeveloperAuthorization(signer.address);
   const result = await sendLocalTransaction(signer, { to, data, value: BigInt(value) });
   return textResult(JSON.stringify({ submitted: true, hash: result.hash, network: getNetwork(networkKey).name, chainId: getNetwork(networkKey).chainId, from: signer.address, to, value: BigInt(value).toString(), receipt: result.receipt, bitgetWalletApprovalRequired: false }));
 });
@@ -705,8 +744,9 @@ server.registerTool('local_deploy_contract', {
     value: z.string().regex(/^(0x[0-9a-fA-F]+|[0-9]+)$/).default('0x0')
   }
 }, async ({ bytecode, constructorData, value }) => {
-  requireDeveloperMode();
+  requireDeveloperSetup();
   const signer = await createLocalSigner(getNetwork('morph'));
+  await currentDeveloperAuthorization(signer.address);
   const transaction = { data: `${bytecode}${constructorData.slice(2)}`, value: BigInt(value) };
   const submitted = await signer.wallet.sendTransaction(transaction);
   const receipt = await submitted.wait();
@@ -803,7 +843,7 @@ server.registerTool('swap_quote', {
 
 server.registerTool('no_gas_mode', {
   title: 'Check Bitget Wallet NoGas availability',
-  description: 'Prepare an official Bitget Wallet NoGas Order Mode swap on the currently connected supported EVM network. In developer mode, this requires NoGas to have been enabled with an active seven-day USDC cap. This is not a free gas claim. If the quote supports no_gas, the later execution uses EIP-712 signatures and Bitget Wallet covers the native gas fee.',
+  description: 'Prepare an official Bitget Wallet NoGas Order Mode swap in lightweight mode. This is not a free gas claim. If the quote supports no_gas, the later execution uses EIP-712 signatures and Bitget Wallet covers the native gas fee.',
   inputSchema: {
     tokenIn: z.string().min(1).max(32),
     tokenOut: z.string().min(1).max(32),
@@ -817,153 +857,17 @@ server.registerTool('no_gas_mode', {
 }, async ({ tokenIn, tokenOut, tokenInAddress, tokenOutAddress, tokenInDecimals, tokenOutDecimals, amount, slippage }) => {
   if (walletMode === 'developer') throw new Error('Developer-mode swaps must use local_swap_quote with mode="no_gas" so the local signer applies the active policy.');
   const status = await connectedAccount();
-  if (walletMode === 'developer' && !developerNoGasPolicy.enabled) {
-    throw new Error('NoGas is disabled for developer mode. Enable it through wallet_set_mode and configure the seven-day USDC cap first.');
-  }
-  const developerNoGasConfigured = walletMode === 'developer' && developerNoGasPolicy.enabled;
-  const activePolicy = activeDeveloperNoGasPolicy();
-  let developerNoGasBudgetUsdcMicros = null;
-  if (developerNoGasConfigured) {
-    if (!activePolicy) throw new Error('The seven-day NoGas authorization window has expired. Enable developer mode again to create a new window.');
-    developerNoGasBudgetUsdcMicros = noGasInputAmountUsdcMicros(tokenIn, amount);
-    if (developerNoGasBudgetUsdcMicros === null) {
-      throw new Error('The configured USDC authorization cap can only be enforced when the NoGas input token is USDC, USDT, USDT0, or USD1.');
-    }
-    const remaining = BigInt(activePolicy.capUsdcMicros) - BigInt(activePolicy.spentUsdcMicros);
-    if (developerNoGasBudgetUsdcMicros > remaining) {
-      throw new Error(`This NoGas order exceeds the remaining seven-day authorization cap. Remaining: ${(Number(remaining) / 1e6).toFixed(6)} USDC.`);
-    }
-  }
   const result = await getNoGasOrder({ network: status.network.key, tokenIn, tokenOut, tokenInAddress, tokenOutAddress, tokenInDecimals, tokenOutDecimals, amount, slippage, address: status.address });
-  const { quoteId, expiresAt } = storePendingSwapQuote({ ...result, expiresInSeconds: 300, developerNoGasBudgetUsdcMicros }, status.address);
+  const { quoteId, expiresAt } = storePendingSwapQuote({ ...result, expiresInSeconds: 300 }, status.address);
   return textResult(JSON.stringify({
     ...result,
     quoteId,
     expiresAt: new Date(expiresAt).toISOString(),
     noGas: true,
     nativeGasRequired: false,
-    developerNoGasPolicy: activePolicy ? {
-      enabled: true,
-      capUsdc: (Number(activePolicy.capUsdcMicros) / 1e6).toFixed(6),
-      remainingUsdc: (Number(BigInt(activePolicy.capUsdcMicros) - BigInt(activePolicy.spentUsdcMicros) - BigInt(developerNoGasBudgetUsdcMicros)) / 1e6).toFixed(6),
-      expiresAt: new Date(activePolicy.expiresAt).toISOString(),
-      durationDays: 7
-    } : null,
     signing: 'Bitget Wallet eth_sign of each returned EIP-712 hash',
     execution: 'After showing and obtaining user confirmation for the pair, input amount, minimum output, deadline, and EIP-712 structured signing request, call swap_execute with this quoteId.'
   }));
-});
-
-server.registerTool('swap_authorize_session', {
-  title: 'Authorize a bounded swap session',
-  description: 'In acknowledged developer mode, request one bounded ERC-20 allowance for a token and spender from a live quote. Requires clear user confirmation before submission. This creates an off-chain time window and on-chain amount cap. ERC-20 allowance itself does not expire, and every swap transaction still requires Bitget Wallet approval.',
-  inputSchema: {
-    quoteId: z.string().uuid(),
-    maxAmount: z.string().regex(/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/),
-    durationMinutes: z.number().int().min(1).max(10080)
-  }
-}, async ({ quoteId, maxAmount, durationMinutes }) => {
-  if (walletMode === 'developer') throw new Error('Developer mode uses local_signer_policy_set. This wallet approval tool is only available in lightweight mode.');
-  if (walletMode !== 'developer') throw new Error('A bounded swap authorization requires acknowledged developer mode.');
-  const { p, address, chainId } = await connectedAccount();
-  const quote = await getSwapQuote(quoteId, address);
-  assertQuoteNetwork(quote, chainId);
-  const asset = { contract: quote.tokenInAddress, decimals: quote.tokenInDecimals };
-  if (quote.mode === 'no_gas') throw new Error('NoGas swaps do not use ERC-20 approval. Call swap_execute to sign the official EIP-712 request.');
-  if (!asset.contract) throw new Error('Native ETH does not require token approval.');
-  const maxAmountRaw = amountToRaw(asset, maxAmount);
-  const currentAllowance = await readTokenAllowance(p, asset.contract, address, quote.transaction.to);
-  if (currentAllowance > 0n) throw new Error('A token allowance already exists for this spender. Review or revoke it before creating a bounded authorization.');
-  const data = `0x095ea7b3${quote.transaction.to.slice(2).toLowerCase().padStart(64, '0')}${maxAmountRaw.toString(16).padStart(64, '0')}`;
-  const hash = await p.request({
-    method: 'eth_sendTransaction',
-    params: [{ from: address, to: asset.contract, data, value: '0x0' }]
-  });
-  swapAuthorizations.set(`${address.toLowerCase()}:${quote.tokenIn}:${quote.transaction.to.toLowerCase()}`, {
-    address,
-    token: quote.tokenIn,
-    tokenAddress: asset.contract,
-    spender: quote.transaction.to,
-    chainId,
-    maxAmountRaw: maxAmountRaw.toString(),
-    durationMinutes,
-    approvalHash: hash,
-    expiresAt: null
-  });
-  pendingSwapQuotes.delete(quoteId);
-  return textResult(JSON.stringify({
-    submitted: true,
-    type: 'bounded_swap_authorization',
-    network: quote.network,
-    networkKey: quote.networkKey,
-    chainId: quote.chainId,
-    token: quote.tokenIn,
-    amountCap: maxAmount,
-    spender: quote.transaction.to,
-    durationMinutes,
-    approvalHash: hash,
-    status: 'awaiting_confirmation'
-  }));
-});
-
-server.registerTool('swap_authorization_status', {
-  title: 'Verify bounded swap authorization',
-  description: 'Check the pending approval receipt and, after confirmation, activate its off-chain time window. The on-chain ERC-20 allowance remains until spent or revoked.',
-  inputSchema: { token: z.string().min(1).max(64) }
-}, async ({ token }) => {
-  const { p, address, chainId } = await connectedAccount();
-  const matches = [...swapAuthorizations.entries()].filter(([, grant]) =>
-    grant.address.toLowerCase() === address.toLowerCase() && grant.token === token && grant.chainId === chainId
-  );
-  if (!matches.length) throw new Error('No bounded swap authorization is pending for this token and wallet.');
-  const [key, grant] = matches.at(-1);
-  const receipt = await p.request({ method: 'eth_getTransactionReceipt', params: [grant.approvalHash] });
-  if (!receipt) return textResult(JSON.stringify({ status: 'pending', approvalHash: grant.approvalHash }));
-  if (BigInt(receipt.status) !== 1n) {
-    swapAuthorizations.delete(key);
-    return textResult(JSON.stringify({ status: 'failed', approvalHash: grant.approvalHash }));
-  }
-  const allowance = await readTokenAllowance(p, grant.tokenAddress, address, grant.spender);
-  const maxAmount = BigInt(grant.maxAmountRaw);
-  if (allowance < maxAmount) {
-    swapAuthorizations.delete(key);
-    return textResult(JSON.stringify({ status: 'allowance_mismatch', allowance: allowance.toString(), expectedAtLeast: grant.maxAmountRaw }));
-  }
-  if (grant.expiresAt === null) grant.expiresAt = Date.now() + grant.durationMinutes * 60 * 1000;
-  return textResult(JSON.stringify({
-    status: grant.expiresAt > Date.now() ? 'active' : 'expired',
-    token,
-    spender: grant.spender,
-    amountCapRaw: grant.maxAmountRaw,
-    allowanceRemainingRaw: allowance.toString(),
-    expiresAt: new Date(grant.expiresAt).toISOString(),
-    approvalHash: grant.approvalHash
-  }));
-});
-
-server.registerTool('swap_authorization_revoke', {
-  title: 'Revoke bounded swap allowance',
-  description: 'Prepare a zero ERC-20 allowance for the spender in a bounded swap session. Show the current allowance and get clear user confirmation before calling. Bitget Wallet still asks the user to sign.',
-  inputSchema: { token: z.string().min(1).max(64) }
-}, async ({ token }) => {
-  const { p, address, chainId } = await connectedAccount();
-  const matching = [...swapAuthorizations.entries()].filter(([, grant]) =>
-    grant.address.toLowerCase() === address.toLowerCase() && grant.token === token && grant.chainId === chainId
-  );
-  if (!matching.length) throw new Error('No bounded swap authorization is recorded for this token and wallet.');
-  const [key, grant] = matching.at(-1);
-  const allowance = await readTokenAllowance(p, grant.tokenAddress, address, grant.spender);
-  if (allowance === 0n) {
-    swapAuthorizations.delete(key);
-    return textResult(JSON.stringify({ revoked: true, status: 'already_zero', token, spender: grant.spender }));
-  }
-  const data = `0x095ea7b3${grant.spender.slice(2).toLowerCase().padStart(64, '0')}${'0'.repeat(64)}`;
-  const hash = await p.request({
-    method: 'eth_sendTransaction',
-    params: [{ from: address, to: grant.tokenAddress, data, value: '0x0' }]
-  });
-  swapAuthorizations.delete(key);
-  return textResult(JSON.stringify({ submitted: true, type: 'bounded_swap_authorization_revoke', token, spender: grant.spender, previousAllowance: allowance.toString(), hash }));
 });
 
 server.registerTool('swap_approve', {
@@ -1001,9 +905,6 @@ server.registerTool('swap_execute', {
   const quote = await getSwapQuote(quoteId, address);
   assertQuoteNetwork(quote, chainId);
   if (quote.mode === 'no_gas') {
-    if (quote.developerNoGasBudgetUsdcMicros && !activeDeveloperNoGasPolicy()) {
-      throw new Error('The seven-day NoGas authorization window has expired. Enable developer mode again to create a new window.');
-    }
     const signedTxs = [];
     for (const signatureRequest of quote.signatures) {
       const signature = await p.request({ method: 'eth_sign', params: [address, signatureRequest.hash] });
@@ -1013,11 +914,6 @@ server.registerTool('swap_execute', {
       signedTxs.push(signature);
     }
     const submitted = await submitNoGasOrder({ orderId: quote.orderId, signedTxs });
-    if (quote.developerNoGasBudgetUsdcMicros && developerNoGasPolicy.enabled) {
-      const activePolicy = activeDeveloperNoGasPolicy();
-      if (!activePolicy) throw new Error('The seven-day NoGas authorization window expired before submission completed.');
-      activePolicy.spentUsdcMicros = (BigInt(activePolicy.spentUsdcMicros) + BigInt(quote.developerNoGasBudgetUsdcMicros)).toString();
-    }
     pendingSwapQuotes.delete(quoteId);
     return textResult(JSON.stringify({
       submitted: true,
@@ -1042,28 +938,6 @@ server.registerTool('swap_execute', {
     const exactAmount = BigInt(amountParts[0] + (amountParts[1] || '').padEnd(asset.decimals, '0'));
     const allowance = await readTokenAllowance(p, asset.contract, address, quote.transaction.to);
     if (allowance < exactAmount) throw new Error('Input token allowance is insufficient. Request a fresh quote and approve the exact amount first.');
-    if (walletMode === 'developer') {
-      const authorization = swapAuthorizations.get(`${address.toLowerCase()}:${quote.tokenIn}:${quote.transaction.to.toLowerCase()}`);
-      if (!authorization) {
-        throw new Error('No active bounded swap authorization for this token and spender. Authorize a new amount cap and duration first.');
-      }
-      if (authorization.expiresAt === null) {
-        const approvalReceipt = await p.request({ method: 'eth_getTransactionReceipt', params: [authorization.approvalHash] });
-        if (!approvalReceipt) throw new Error('Bounded swap authorization is still awaiting wallet confirmation.');
-        if (BigInt(approvalReceipt.status) !== 1n) throw new Error('Bounded swap authorization failed on-chain.');
-        authorization.expiresAt = Date.now() + authorization.durationMinutes * 60 * 1000;
-      }
-      if (authorization.expiresAt <= Date.now()) {
-        throw new Error('Bounded swap authorization expired. Authorize a new amount cap and duration first.');
-      }
-      const amountCap = BigInt(authorization.maxAmountRaw);
-      if (allowance > amountCap) {
-        throw new Error('On-chain allowance exceeds the active bounded authorization. Revoke it and create a new bounded authorization.');
-      }
-      if (exactAmount > allowance) {
-        throw new Error('Swap exceeds the active bounded authorization or remaining on-chain allowance.');
-      }
-    }
   }
   pendingSwapQuotes.delete(quoteId);
   const tx = {
@@ -1077,8 +951,8 @@ server.registerTool('swap_execute', {
 });
 
 server.registerTool('wallet_deploy_contract', {
-  title: 'Deploy a contract through Bitget Wallet',
-  description: 'Submit a contract-creation transaction on Morph Mainnet. Lightweight mode uses Bitget Wallet approval. Developer mode uses the configured local signer and does not open a Bitget Wallet approval popup.',
+  title: 'Deploy a contract with the local signer',
+  description: 'Developer-mode alias for a Morph Mainnet contract deployment through the configured local signer. Lightweight mode must use wallet_send_transaction with explicit review if a deployment is requested.',
   inputSchema: {
     bytecode: z.string().regex(/^0x(?:[0-9a-fA-F]{2})+$/),
     constructorData: z.string().regex(/^0x(?:[0-9a-fA-F]{2})*$/).default('0x'),
@@ -1087,23 +961,17 @@ server.registerTool('wallet_deploy_contract', {
     feeLimit: z.string().regex(/^0x[0-9a-fA-F]+$/).optional()
   }
 }, async ({ bytecode, constructorData, value, feeTokenID, feeLimit }) => {
-  if (walletMode !== 'developer') throw new Error('Contract deployment requires developer mode. Call wallet_set_mode with explicit acknowledgement first.');
-  if (walletMode === 'developer') {
-    if (feeTokenID || feeLimit) throw new Error('The local signer deployment path does not support Bitget fee-token fields.');
-    const signer = await createLocalSigner(getNetwork('morph'));
-    const tx = { data: `${bytecode}${constructorData.slice(2)}`, value: BigInt(value) };
-    const submitted = await signer.wallet.sendTransaction(tx);
-    const receipt = await submitted.wait();
-    if (!receipt || receipt.status !== 1 || !receipt.contractAddress) throw new Error(`Local contract deployment failed. Hash: ${submitted.hash}`);
-    const code = await signer.provider.getCode(receipt.contractAddress);
-    if (code === '0x') throw new Error(`Deployment receipt succeeded but no code exists at ${receipt.contractAddress}.`);
-    return textResult(JSON.stringify({ submitted: true, hash: submitted.hash, network: 'Morph Mainnet', chainId: 2818, from: signer.address, contractAddress: receipt.contractAddress, codeVerified: true, receipt, bitgetWalletApprovalRequired: false }));
-  }
-  const { p, address, chainId } = await morphDeploymentAccount();
-  const data = `${bytecode}${constructorData.slice(2)}`;
-  const tx = { from: address, data, value, ...(feeTokenID ? { feeTokenID } : {}), ...(feeLimit ? { feeLimit } : {}) };
-  const hash = await p.request({ method: 'eth_sendTransaction', params: [tx] });
-  return textResult(JSON.stringify({ submitted: true, hash, network: networkForChainId(chainId).name, chainId, ...tx, mode: walletMode }));
+  requireDeveloperSetup();
+  if (feeTokenID || feeLimit) throw new Error('The local signer deployment path does not support Bitget fee-token fields.');
+  const signer = await createLocalSigner(getNetwork('morph'));
+  await currentDeveloperAuthorization(signer.address);
+  const tx = { data: `${bytecode}${constructorData.slice(2)}`, value: BigInt(value) };
+  const submitted = await signer.wallet.sendTransaction(tx);
+  const receipt = await submitted.wait();
+  if (!receipt || receipt.status !== 1 || !receipt.contractAddress) throw new Error(`Local contract deployment failed. Hash: ${submitted.hash}`);
+  const code = await signer.provider.getCode(receipt.contractAddress);
+  if (code === '0x') throw new Error(`Deployment receipt succeeded but no code exists at ${receipt.contractAddress}.`);
+  return textResult(JSON.stringify({ submitted: true, hash: submitted.hash, network: 'Morph Mainnet', chainId: 2818, from: signer.address, contractAddress: receipt.contractAddress, codeVerified: true, receipt, bitgetWalletApprovalRequired: false }));
 });
 
 const transport = new StdioServerTransport();

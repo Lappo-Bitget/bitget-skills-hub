@@ -2,7 +2,8 @@
 name: bitget-agentic-wallet
 description: >-
   Use for Bitget Wallet operations across supported EVM networks, including
-  connection, status, read-only queries, and user-approved transactions on
+  connection, status, read-only queries, user-approved transactions, and
+  policy-authorized local signer transactions on
   BNB Smart Chain, Arbitrum One, Ethereum Mainnet, Polygon PoS, Base, and
   Morph Mainnet. Contract deployment is Morph-specific. Agent ID and wallet operations use the active supported EVM network when the underlying contract or protocol is deployed there.
   Connection, balances, transfers, approvals, swaps, NoGas, and ordinary EVM
@@ -27,10 +28,27 @@ wallet integration on every agent platform by itself.
 
 ## Select one operating mode
 
-Choose the mode from the user's request. If the user does not choose a mode,
-use **lightweight mode**.
+After the user scans the WalletConnect QR and explicitly confirms the wallet is
+connected, verify the session with `wallet_status`. Then proactively ask the user
+to choose lightweight mode or developer mode, and explain both options before
+continuing. Do not silently select a mode. If the user has already clearly
+selected a mode in the conversation, acknowledge it and continue without asking
+again. A direct contract-development or deployment request selects developer
+mode and starts that work without requiring a duplicate selection.
 
-### Lightweight mode (default)
+Use this concise explanation when asking:
+
+> 请选择一种钱包模式：
+> - **轻量模式**：使用已连接的 Bitget Wallet。查询和准备交易后，每笔链上交易都由你在 Bitget Wallet 中查看并确认，适合日常查询和需要逐笔审核的操作。
+> - **开发者模式**：使用单独配置的本地自动签名钱包，在已设定的额度、网络、交易对和滑点策略内自动签名并广播，交易不会弹出 Bitget Wallet 审批。需要在本机单独配置该钱包，且本地私钥拥有该钱包的完整控制权。
+>
+> 你想使用哪一种？
+
+After the user chooses developer mode, follow the developer-mode setup below.
+If they choose lightweight mode, record it with `wallet_set_mode` and continue
+using the connected Bitget Wallet signer with per-transaction approval.
+
+### Lightweight mode
 
 Use for connection/status, balances, allowances, Agent ID lookup, contract reads,
 transaction/receipt inspection, and the existing Agent ID mint flow. Writes are
@@ -47,8 +65,8 @@ for repeated swaps under a bounded token-approval session. This mode supports:
 - arbitrary contract calls and native/ERC-20 transfers;
 - contract deployment transactions with creation bytecode and constructor data;
 - Morph fee-token fields (`feeTokenID`, `feeLimit`) when supported by the wallet;
-- a user-defined ERC-20 swap amount cap and off-chain time window for repeated
-  swaps through one bounded on-chain allowance;
+- a local signer swap policy with a seven-day cumulative cap, per-trade cap,
+  network, token pair, and slippage scope;
 - local Hardhat compile/test and deployment through a configured secret provider.
 
 After developer mode is acknowledged, ask two separate questions. First ask
@@ -67,6 +85,9 @@ Developer-mode signing uses the independent local automatic signer. Before its
 first swap, call `local_signer_policy_set` with the selected network, token
 pair, cumulative cap, optional per-trade cap, and slippage. Use
 `local_swap_quote` and `local_swap_execute` only while that policy is active.
+The seven-day authorization ledger is shared across supported networks and
+token pairs for the same local signer address. Reconfiguring an active window
+cannot increase its cap or enable NoGas after it was disabled.
 For transfers use `local_send_transaction`. For Morph deployment use
 `local_deploy_contract` or `wallet_deploy_contract` in developer mode. For
 Hardhat signing, use
@@ -162,11 +183,14 @@ action per view and verify desktop and narrow-screen layouts before delivery.
   response, wait for a later user message that clearly confirms the wallet is
   connected, such as “确认连接好了”. A message that merely requests
   connection or says the QR was displayed is not confirmation. Only then call
-  `wallet_status` and verify the approved address and active EVM network. Do not poll,
-  check status proactively, or generate replacement QRs
-  while the pairing is pending. If the user says the QR expired or cannot be
-  scanned, call `connect_wallet` once with the same `network` to create a fresh
-  QR and render it in that response, then wait for confirmation again.
+  `wallet_status` and verify the approved address and active EVM network. Once
+  the connection is verified, proactively present the lightweight/developer
+  mode choice and explain their signing behavior, local-wallet requirement, and
+  approval experience. Do not poll, check status proactively, or generate
+  replacement QRs while the pairing is pending. If the user says the QR expired
+  or cannot be scanned, call `connect_wallet` once with the same `network` to
+  create a fresh QR and render it in that response, then wait for confirmation
+  again.
 - **For a network change after connection,** call `wallet_switch_network` with
   one of the six supported network keys. This uses the same approved session
   and must not create a second QR. Only create a new QR after the session was
@@ -181,9 +205,10 @@ action per view and verify desktop and narrow-screen layouts before delivery.
 - Use `wallet_send_transaction` for lightweight-mode calls and transfers. In
   developer mode, use `local_send_transaction` to broadcast through the local
   signer without a Bitget Wallet approval popup.
-- In lightweight mode, `wallet_deploy_contract` uses Bitget Wallet approval.
-  In developer mode, it routes through the local Morph signer and verifies
-  deployed bytecode before reporting success.
+- Use `local_deploy_contract` or the developer-only `wallet_deploy_contract`
+  alias for Morph deployments. Both use the configured local signer and verify
+  deployed bytecode. Lightweight mode can use `wallet_send_transaction` only
+  after explicit review of the creation transaction.
 - For an explicitly selected Hardhat path, follow
   [references/hardhat-morph.md](references/hardhat-morph.md); do not use
   `wallet_deploy_contract` for the same deployment.

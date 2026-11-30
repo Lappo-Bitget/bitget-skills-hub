@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
   [switch]$ReadKey,
   [switch]$Delete,
@@ -53,6 +53,8 @@ function Unprotect-LocalWalletKey {
 }
 
 if ($ValidateOnly) {
+  $key = Unprotect-LocalWalletKey
+  if ($key -notmatch '^0x[0-9a-fA-F]{64}$') { throw 'The decrypted key is invalid.' }
   Write-Output 'ok'
   exit 0
 }

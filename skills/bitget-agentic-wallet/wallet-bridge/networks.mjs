@@ -11,7 +11,7 @@ export const NETWORKS = Object.freeze({
     key: 'bsc',
     name: 'BNB Smart Chain',
     chainId: 56,
-    rpcUrl: 'https://bsc-dataseed.binance.org',
+    rpcUrl: process.env.BITGET_RPC_BSC || 'https://bsc.publicnode.com',
     nativeSymbol: 'BNB',
     explorerUrl: 'https://bscscan.com/'
   }),
@@ -35,7 +35,7 @@ export const NETWORKS = Object.freeze({
     key: 'polygon',
     name: 'Polygon PoS',
     chainId: 137,
-    rpcUrl: 'https://polygon-rpc.com',
+    rpcUrl: process.env.BITGET_RPC_POLYGON || 'https://polygon.drpc.org',
     nativeSymbol: 'POL',
     explorerUrl: 'https://polygonscan.com/'
   }),

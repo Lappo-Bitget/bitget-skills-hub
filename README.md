@@ -3,12 +3,13 @@
 Codex Skill for connecting Bitget Wallet to Morph Mainnet, BNB Smart Chain,
 Arbitrum One, Ethereum Mainnet, Polygon PoS, and Base through WalletConnect.
 It supports multi-network EVM connection/status/read operations and
-user-approved wallet transactions. Morph-specific capabilities include bounded
-developer-mode swaps and an explicitly selected local
+user-approved wallet transactions plus bounded local-signer operations in
+developer mode. Morph-specific capabilities include an explicitly selected local
 Hardhat build/deploy workflow. WalletConnect keeps keys and signatures inside
-Bitget Wallet. The Hardhat path is separate and requires a host-configured
-secret provider. No user wallet key is entered into this repository, a local
-configuration page, or chat.
+Bitget Wallet. Developer mode uses a separate local signer whose key is entered
+only in the Windows setup window and protected with DPAPI. The Hardhat path is
+separate and requires a host-configured secret provider. No key is entered into
+this repository or chat.
 
 ## Install the skill
 
@@ -50,10 +51,10 @@ servers themselves:
 npx skills add Lappo-Bitget/bitget-skills-hub --skill bitget-agentic-wallet -g -y
 ```
 
-## Bitget Wallet official Morph Swap API
+## Bitget Wallet official EVM Swap API
 
 The local bridge exposes `swap_quote`, `swap_approve`, and `swap_execute` for
-the official Bitget Wallet Morph Swap API. The bridge calls the shared proxy at
+the official Bitget Wallet Swap API on the active supported EVM network. The bridge calls the shared proxy at
 `https://morph-agent-id.pages.dev/api/swap-quote`, so users installing this
 repository do not need their own BGW API credentials. The owner configures the
 shared API credentials once as Cloudflare Pages Secrets on the `morph-agent-id`
@@ -64,7 +65,7 @@ BGW_API_KEY=your_api_key
 BGW_API_SECRET=your_api_secret
 ```
 
-From the repository's `agent-id-protocol` directory, run these commands in a
+From the repository's `deployment/morph-agent-id` directory, run these commands in a
 local terminal. Wrangler prompts for each value; enter it directly at the
 terminal prompt. Do not paste it into chat, commit it, or put it in the skill
 files:
@@ -75,17 +76,19 @@ npx wrangler pages secret put BGW_API_SECRET --project-name morph-agent-id
 ```
 
 If either secret is missing, the proxy returns a configuration error and
-`swap_quote` stops. The quote is one-use and expires. ERC-20 approval and Swap
-are separate wallet confirmations, and the bridge never bypasses Bitget Wallet
-signing.
+`swap_quote` stops. The quote is one-use and expires. In lightweight mode,
+ERC-20 approval and Swap are separate wallet confirmations. Developer mode uses
+the separate DPAPI-backed local signer path described below.
 
 For repeated swaps, developer mode asks two independent setup questions. It
 asks whether to enable NoGas mode, then separately collects a seven-day
 cumulative authorization cap in USDC, defaulting to 5000 USDC. It collects the
 cap even when NoGas is disabled. The local DPAPI-backed signer enforces the
-window and cumulative cap for supported stablecoin pairs. In developer mode it
-signs and broadcasts standard or NoGas swaps without a Bitget Wallet approval
-popup. The local private key remains protected by Windows DPAPI at rest.
+same seven-day authorization window and cumulative USDC-equivalent cap across
+supported networks and token pairs. In developer mode it signs and broadcasts
+standard or NoGas swaps without a Bitget Wallet approval popup. The local
+private key remains protected by Windows DPAPI at rest. The authorization
+ledger stores only the wallet address, mode, window, cap, and spend counters.
 
 ## Network proxy
 
@@ -93,7 +96,10 @@ The installer and bridge detect a configured Windows system HTTP proxy automatic
 
 On restricted networks, set `WALLETCONNECT_PROXY` to an HTTP(S) proxy URL or pass `--proxy=http://127.0.0.1:7890` to the installer. `HTTPS_PROXY`, `HTTP_PROXY`, and `ALL_PROXY` are also supported. Explicit environment variables and the `--proxy` option take precedence over the system setting.
 
-The bridge validates the proxy scheme before starting. It routes only WalletConnect WebSocket traffic through the proxy and keeps Morph RPC requests on their configured endpoint. After changing the proxy or MCP configuration, restart the client so it launches a fresh bridge process.
+The bridge validates the proxy scheme before starting. It routes only
+WalletConnect WebSocket traffic through the proxy and keeps chain RPC requests
+on their configured endpoints. After changing the proxy or MCP configuration,
+restart the client so it launches a fresh bridge process.
 
 ## GitHub automatic sync
 
@@ -109,9 +115,11 @@ git config core.hooksPath .githooks
 
 ## Security
 
-The bridge never accepts wallet keys in chat, terminal prompts, or local
-configuration pages. WalletConnect transactions remain reviewed and signed in
-Bitget Wallet. Hardhat deployment is available only when the host supplies
+The bridge never accepts wallet keys in chat, command-line arguments, or
+plaintext environment variables. Developer-wallet keys are entered in the
+local Windows setup window and protected at rest with DPAPI. Lightweight
+WalletConnect transactions remain reviewed and signed in Bitget Wallet.
+Hardhat deployment is available only when the host supplies
 `MORPH_DEPLOYER_PRIVATE_KEY` through a trusted secret provider. The value is
 never printed, persisted, or committed. See
 `skills/bitget-agentic-wallet/references/hardhat-morph.md`.

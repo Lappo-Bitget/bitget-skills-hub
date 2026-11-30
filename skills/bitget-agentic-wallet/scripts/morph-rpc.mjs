@@ -7,9 +7,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 let ethers;
 try {
-  ethers = require(path.resolve(here, '../../../../agent-id-protocol/node_modules/ethers'));
+  ethers = require(path.resolve(here, '../wallet-bridge/node_modules/ethers'));
 } catch {
-  console.error(JSON.stringify({ error: 'ethers dependency not found. Run this script from the project checkout with agent-id-protocol dependencies installed.' }));
+  console.error(JSON.stringify({ error: 'ethers dependency not found. Run the bridge dependency installation for this skill first.' }));
   process.exit(2);
 }
 

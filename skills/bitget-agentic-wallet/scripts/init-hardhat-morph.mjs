@@ -9,10 +9,10 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ASSET_DIR = path.resolve(SCRIPT_DIR, '../assets/hardhat-morph');
 const REGISTRY = 'https://registry.npmjs.org';
 const REQUIRED_PACKAGES = Object.freeze({
-  hardhat: '2.26.3',
+  hardhat: '2.30.0',
   ethers: '6.17.0',
-  '@nomicfoundation/hardhat-ethers': '3.0.8',
-  '@nomicfoundation/hardhat-chai-matchers': '2.0.8',
+  '@nomicfoundation/hardhat-ethers': '3.1.0',
+  '@nomicfoundation/hardhat-chai-matchers': '2.1.0',
   chai: '4.5.0'
 });
 const REQUIRED_SCRIPTS = Object.freeze({
@@ -22,7 +22,7 @@ const REQUIRED_SCRIPTS = Object.freeze({
 const GENERATED_FILES = Object.freeze([
   ['morph.hardhat.config.cjs', 'morph.hardhat.config.cjs'],
   ['MorphHello.sol', path.join('morph-hardhat-contracts', 'MorphHello.sol')],
-  ['MorphHello.test.cjs', path.join('morph-hardhat-test', 'MorphHello.test.cjs')]
+  ['MorphHello.hardhat.cjs', path.join('morph-hardhat-test', 'MorphHello.test.cjs')]
 ]);
 
 function usage() {

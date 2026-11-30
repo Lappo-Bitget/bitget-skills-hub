@@ -56,10 +56,10 @@ The installer pins the following development dependencies:
 
 | Package | Version |
 | --- | --- |
-| `hardhat` | `2.26.3` |
+| `hardhat` | `2.30.0` |
 | `ethers` | `6.17.0` |
-| `@nomicfoundation/hardhat-ethers` | `3.0.8` |
-| `@nomicfoundation/hardhat-chai-matchers` | `2.0.8` |
+| `@nomicfoundation/hardhat-ethers` | `3.1.0` |
+| `@nomicfoundation/hardhat-chai-matchers` | `2.1.0` |
 | `chai` | `4.5.0` |
 
 Packages come from the public npm registry at `https://registry.npmjs.org/`.
@@ -72,15 +72,15 @@ switches registries or uses a project/global Hardhat version outside the pins.
 
 ## Dependency audit snapshot
 
-The tested pinned toolchain (`hardhat@2.26.3`, ethers `6.17.0`, plugins
-`3.0.8/2.0.8`, chai `4.5.0`) reported 18 npm audit findings in the development
-dependency tree (10 low, 2 moderate, 6 high); `npm audit --omit=dev` reported
-zero production findings. These include transitive development packages, not
-the skill's wallet bridge runtime. An isolated check of Hardhat `2.29.2`
-reported 19 findings and did not reduce the count. Hardhat 3 requires a plugin
-and config migration that has not been verified here, so the tested v2 pins
-remain. Re-run `npm audit` against the generated lockfile before a production
-project adopts this toolchain; do not apply `npm audit fix --force` blindly.
+The pinned toolchain is isolated to the generated Hardhat project. Its packages
+are installed with lifecycle scripts disabled, and the initializer verifies the
+exact versions before writing project files. In the current npm audit snapshot,
+the generated development tree reports 19 advisories, while
+`npm audit --omit=dev --audit-level=high` reports zero production findings.
+These findings belong to the Hardhat 2 development toolchain and are not loaded
+by the wallet bridge runtime. Hardhat 3 removes most of this legacy chain but
+requires a separate, verified ESM/config migration, so this workflow keeps the
+tested Hardhat 2 pins and discloses the development-only audit boundary.
 
 ## Compile and test
 

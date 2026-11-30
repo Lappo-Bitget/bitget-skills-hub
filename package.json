@@ -1,10 +1,13 @@
 {
   "name": "bitget-skills-hub",
   "version": "0.2.0",
-  "description": "One-step installer for the Bitget Wallet Agent Skill and Morph WalletConnect bridge",
+  "description": "One-step installer for the Bitget Wallet Agent Skill and Bitget Wallet EVM WalletConnect bridge",
   "type": "module",
   "bin": {
     "bitget-skills-hub": "./install.mjs"
+  },
+  "scripts": {
+    "test": "npm --prefix skills/bitget-agentic-wallet/wallet-bridge test && node --test deployment/morph-agent-id/tests/swap-quote.test.mjs skills/bitget-agentic-wallet/scripts/morph-hardhat-deploy.test.mjs"
   },
   "files": [
     "install.mjs",

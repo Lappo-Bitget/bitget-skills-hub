@@ -14,10 +14,34 @@ Use this reference whenever the user asks for a wallet capability beyond Agent I
    documentation. Never invent a CLI command, operation ID, contract address,
    route, or supported venue.
 3. For a read, query the provider/RPC and state the block or freshness when it matters.
-4. For a write, prepare a wallet transaction and show its complete review details.
-   The user confirms in Bitget Wallet; the wallet supplies gas and signs/broadcasts.
+4. For a write, follow the active mode. In lightweight mode, prepare a wallet
+   transaction, show its complete review details, and obtain confirmation in
+   Bitget Wallet. In developer mode, use the configured local signer only after
+   the active policy and authorization ledger accept the transaction.
 5. Verify the receipt and resulting state. If no hash exists, nothing has been
    broadcast. If the result is unknown, look up the transaction before retrying.
+
+## Mode selection after connection
+
+After the user scans the WalletConnect QR and confirms the connection, call
+`wallet_status` to verify the connected address and active network. Then
+proactively ask them to choose a mode, unless they have already selected one or
+their direct contract-development/deployment request already selects developer
+mode. Explain the difference clearly:
+
+- **Lightweight mode:** the connected Bitget Wallet remains the signing device.
+  The user reviews and approves each on-chain transaction in the wallet app.
+  Use this for reads and ordinary operations that should retain per-transaction
+  wallet review.
+- **Developer mode:** a separately configured local automatic-signing wallet
+  signs and broadcasts within its configured policy without opening a Bitget
+  Wallet approval popup. It requires local setup, and its private key gives full
+  control of that separate wallet. Explain the configured limits and signing
+  scope before enabling it.
+
+After an explicit choice, record the mode with `wallet_set_mode` before
+proceeding. Developer-mode setup separately collects the NoGas preference and
+the seven-day USDC cap.
 
 ## Capability notes
 
@@ -36,17 +60,18 @@ Use this reference whenever the user asks for a wallet capability beyond Agent I
 - **Approvals:** show token, spender, current allowance, requested allowance, and
   whether an exact or unlimited approval is being prepared. Never enlarge an
   allowance silently.
-- **Developer swap sessions:** after explicit developer-mode acknowledgement,
-  the connected Bitget Wallet path supports one bounded ERC-20 allowance with a
-  user-selected cumulative amount cap and duration up to seven days. The bridge
-  enforces the time window and amount cap off-chain while the token contract
-  enforces the allowance. ERC-20 allowance has no native expiry, so explain
-  that unused allowance remains until spent or revoked. Every swap transaction
-  still needs Bitget Wallet signing on this path.
-- **Swaps and quotes:** use a supported EVM DEX or aggregator only after checking
-  live availability, route, slippage, minimum received, and fee. A quote is not an
-  order. Support market swaps and limit/trigger orders only when an available Morph
-  venue explicitly offers them; otherwise explain that execution venue is missing.
+- **Developer swap policies:** after explicit developer-mode acknowledgement,
+  configure the local DPAPI-backed signer and create a policy with a seven-day
+  cumulative cap, per-trade cap, network, token pair, and slippage. The policy
+  is checked against a local authorization ledger. The seven-day spend counter
+  is shared across supported networks and token pairs for the same local
+  wallet address. Use the local signer path instead of requesting Bitget Wallet
+  approval for each developer-mode transaction.
+- **Swaps and quotes:** use the Bitget Wallet official Swap API or another verified
+  EVM DEX/aggregator only after checking live availability, route, slippage,
+  minimum received, and fee. A quote is not an order. Support market, limit, or
+  trigger orders only when the selected network's available venue explicitly
+  offers them; otherwise explain that the execution venue is missing.
   Do not silently turn a trigger into an immediate swap.
 - **Contracts and signatures:** explain the target, selector/function, calldata or
   typed message, value, and risk. Do not sign opaque data without a readable review.
@@ -55,9 +80,10 @@ Use this reference whenever the user asks for a wallet capability beyond Agent I
 - **Transaction history/order management:** distinguish confirmed chain transactions
   from DEX orders and wallet activity. Query each from its actual data source; chain
   history alone does not prove the state of an off-chain or protocol order.
-- **DeFi, prediction, and x402:** route only to a verified Morph-compatible
-  protocol/tool. If none is available, say that the category is not currently
-  executable here rather than routing to Binance or Bitget exchange APIs.
+- **DeFi, prediction, and x402:** route only to a verified protocol/tool deployed
+  on the active supported EVM network. If none is available, say that the
+  category is not currently executable here rather than routing to Binance or
+  Bitget exchange APIs.
 
 ## Active-network balance reads
 
@@ -82,15 +108,18 @@ show that asset as unavailable and do not substitute zero.
 
 ## Security boundary
 
-All private-key custody and signing remain inside the user's wallet. Do not ask for
-secrets in chat or terminal. State failures exactly when possible, distinguish an
-estimate failure from a mined revert, and never report success without receipt and
-state verification.
+In lightweight mode, private-key custody and signing remain inside the connected
+Bitget Wallet. In developer mode, the separate local signer's private key is
+entered only through the protected setup window and signing is limited by the
+active local policy and seven-day authorization ledger. Do not ask for secrets in
+chat or terminal. State failures exactly when possible, distinguish an estimate
+failure from a mined revert, and never report success without receipt and state
+verification.
 
 ## Swap on supported EVM networks
 
-Use Bitget Wallet's official Swap API for Morph Mainnet swaps. The API lists
-Morph Chain ID 2818 as supporting Instruction Mode. It requires an API Key and
+Use Bitget Wallet's official Swap API for swaps on the active supported EVM
+network. The request includes that network's chain ID and requires an API Key and
 API Secret approved for the account. Keep both in server-side Cloudflare Pages
 secrets only. The browser must never receive the API Secret. If credentials or access for the selected network are missing, explain that and do not fall back to an unverified router.
 
@@ -120,17 +149,10 @@ NoGas is disabled, then pass both `noGasMode` and `sevenDayCapUsdc` to
 `wallet_set_mode`. Before the user signs, show the pair, amount, minimum received, slippage, market,
 transaction target, value, and expiry. The quote tool checks ERC-20 allowance
 and returns a one-use quote ID. In lightweight mode, use `swap_approve` only
-after clear confirmation for the exact amount. In developer mode, show the
-chosen input token, spender, cumulative amount cap, duration, and the lack of
-on-chain expiry, then call `swap_authorize_session` once after clear
-confirmation. Verify it with `swap_authorization_status`. Active sessions may
-submit later quotes for the same token and spender without another
-conversation-level authorization prompt until the cap or time window is
-exhausted. Bitget Wallet still asks the user to sign each transaction on this
-path. Request a fresh quote for each user-requested swap, verify receipts,
-and never retry an unknown submission. In developer mode, `local_signer_status`
-and `local_signer_setup` configure the Windows DPAPI-backed signer.
-`local_signer_policy_set` creates the bounded seven-day policy.
-`local_swap_quote` and `local_swap_execute` sign and broadcast standard swaps
-and NoGas EIP-712 requests locally, including exact ERC-20 approval when a
-standard swap needs it. No Bitget Wallet approval is requested on this path.
+after clear confirmation for the exact amount. In developer mode, configure the Windows DPAPI-backed signer with
+`local_signer_status` and `local_signer_setup`, then create the bounded
+seven-day policy with `local_signer_policy_set`. Use `local_swap_quote` and
+`local_swap_execute` to sign and broadcast standard swaps or NoGas EIP-712
+requests locally. No Bitget Wallet approval is requested on this path. Request
+a fresh quote for each user-requested swap, verify receipts, and never retry an
+unknown submission.
