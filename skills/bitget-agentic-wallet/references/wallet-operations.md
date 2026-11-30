@@ -113,7 +113,11 @@ then uses `swap_execute` to sign each hash with `eth_sign` and call
 the official quote supports this feature. If the feature is absent, report that
 NoGas is unavailable for the pair.
 
-Before the user signs, show the pair, amount, minimum received, slippage, market,
+When developer mode is enabled, ask two independent questions. Ask whether
+NoGas should be enabled, then separately collect the seven-day cumulative
+authorization cap in USDC, defaulting to `5000`. Collect the cap even when
+NoGas is disabled, then pass both `noGasMode` and `sevenDayCapUsdc` to
+`wallet_set_mode`. Before the user signs, show the pair, amount, minimum received, slippage, market,
 transaction target, value, and expiry. The quote tool checks ERC-20 allowance
 and returns a one-use quote ID. In lightweight mode, use `swap_approve` only
 after clear confirmation for the exact amount. In developer mode, show the
@@ -124,4 +128,9 @@ submit later quotes for the same token and spender without another
 conversation-level authorization prompt until the cap or time window is
 exhausted. Bitget Wallet still asks the user to sign each transaction on this
 path. Request a fresh quote for each user-requested swap, verify receipts,
-and never retry an unknown submission.
+and never retry an unknown submission. In developer mode, `local_signer_status`
+and `local_signer_setup` configure the Windows DPAPI-backed signer.
+`local_signer_policy_set` creates the bounded seven-day policy.
+`local_swap_quote` and `local_swap_execute` sign and broadcast standard swaps
+and NoGas EIP-712 requests locally, including exact ERC-20 approval when a
+standard swap needs it. No Bitget Wallet approval is requested on this path.
