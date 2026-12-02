@@ -9,10 +9,10 @@ Use this reference whenever the user asks for a wallet capability beyond Agent I
    pending transaction, DeFi, prediction market, or x402.
 2. For connection, status, read-only RPC calls, and ordinary EVM transactions,
    use the currently active supported network. For Agent ID, swaps, and
-   Morph-specific deployment workflows, check whether a Morph-compatible tool
-   or named protocol is available in this session. Read its current guide or
-   documentation. Never invent a CLI command, operation ID, contract address,
-   route, or supported venue.
+   contract deployment, use the local signer on the selected supported EVM
+   network. For Morph AltFee deployments, check whether the Morph-specific
+   helper is available in this session and read its current guide. Never invent
+   a CLI command, operation ID, contract address, route, or supported venue.
 3. For a read, query the provider/RPC and state the block or freshness when it matters.
 4. For a write, follow the active mode. In lightweight mode, prepare a wallet
    transaction, show its complete review details, and obtain confirmation in
@@ -75,6 +75,13 @@ the seven-day USDC cap.
   Do not silently turn a trigger into an immediate swap.
 - **Contracts and signatures:** explain the target, selector/function, calldata or
   typed message, value, and risk. Do not sign opaque data without a readable review.
+- **Contract development and deployment:** when the user requests a new contract,
+  collect a natural-language behavior description, generate readable Solidity,
+  compile and test it in an isolated project, then show source, ABI, bytecode
+  hash, selected network, deployer, gas estimate, predicted address, and maximum
+  native-gas cost. Obtain one clear confirmation immediately before calling the
+  local deployment tool. Verify the receipt, chain ID, address, and runtime
+  bytecode afterward.
 - **Pending transactions:** inspect receipt/status and nonce before replacement or
   cancellation. Replacement requires an explicit user request and wallet review.
 - **Transaction history/order management:** distinguish confirmed chain transactions

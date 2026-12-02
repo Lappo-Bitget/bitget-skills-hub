@@ -4,7 +4,7 @@ Use this when the user wants a Hardhat project created or the pinned Morph
 toolchain added to an existing project. The initializer scopes generated files
 so it can coexist with other contracts and configurations:
 
-- `morph.hardhat.config.cjs` (Morph Mainnet 2818 and Hoodi 2910)
+- `morph.hardhat.config.cjs` (Morph, BSC, Arbitrum, Ethereum, Polygon, Base, and Morph Hoodi)
 - `morph-hardhat-contracts/MorphHello.sol`
 - `morph-hardhat-test/MorphHello.test.cjs`
 - Hardhat artifacts/cache under separate `artifacts/morph-hardhat` and
@@ -93,7 +93,10 @@ npx hardhat --config morph.hardhat.config.cjs test
 
 The dedicated config routes only the generated sample contract and smoke test;
 it does not alter `hardhat.config.*`, existing contracts, test folders, or
-package scripts. Morph Mainnet RPC can be overridden with `MORPH_RPC_URL`;
-Hoodi RPC can be overridden with `MORPH_HOODI_RPC_URL`. Neither network config
-contains signing keys. Read [hardhat-morph.md](hardhat-morph.md) for the
-separate, explicitly confirmed deployment workflow.
+package scripts. RPCs can be overridden with `MORPH_RPC_URL`,
+`BITGET_RPC_BSC`, `BITGET_RPC_ARBITRUM`, `BITGET_RPC_ETHEREUM`,
+`BITGET_RPC_POLYGON`, `BITGET_RPC_BASE`, and `MORPH_HOODI_RPC_URL`. Network
+configuration contains no signing keys. Use the local signer deployment tool
+for any of the six supported EVM networks. Read
+[hardhat-morph.md](hardhat-morph.md) only when using Morph's separate AltFee
+deployment helper.

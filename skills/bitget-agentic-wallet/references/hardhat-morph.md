@@ -1,7 +1,10 @@
-# Hardhat deployment on Morph Mainnet
+# Hardhat AltFee deployment on Morph Mainnet
 
-Use this workflow for local Hardhat signing in developer mode. It deploys from
-a host-configured Morph deployer account; it does not use WalletConnect.
+Use this workflow for the Morph-specific BGB AltFee transaction format in
+developer mode. It deploys from a host-configured Morph deployer account and
+does not use WalletConnect. For BSC, Arbitrum, Ethereum, Polygon, and Base,
+compile the contract with the isolated Hardhat project and use the local
+signer deployment tool with the selected network.
 
 The skill ships `scripts/morph-hardhat-deploy.mjs`. It consumes a standard
 Hardhat artifact and ethers v6, targets Morph Mainnet, uses the

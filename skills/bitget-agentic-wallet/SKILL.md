@@ -5,7 +5,7 @@ description: >-
   connection, status, read-only queries, user-approved transactions, and
   policy-authorized local signer transactions on
   BNB Smart Chain, Arbitrum One, Ethereum Mainnet, Polygon PoS, Base, and
-  Morph Mainnet. Contract deployment is Morph-specific. Agent ID and wallet operations use the active supported EVM network when the underlying contract or protocol is deployed there.
+  Morph Mainnet. Contract deployment through the local signer supports all six listed EVM networks. The Hardhat AltFee deployment helper remains Morph-specific. Agent ID and wallet operations use the active supported EVM network when the underlying contract or protocol is deployed there.
   Connection, balances, transfers, approvals, swaps, NoGas, and ordinary EVM
   transactions use the active supported network.
 ---
@@ -18,7 +18,9 @@ an independent local wallet whose private key is protected by Windows DPAPI.
 A WalletConnect session does not grant local signing authority.
 
 When the user asks to build or deploy a contract, enter developer mode and
-start the requested work; do not ask them to repeat a mode-selection step. At
+first ask them to describe the desired contract behavior in natural language.
+Use that description as the source of truth for code generation, then start the
+requested work without asking them to repeat a mode-selection step. At
 runtime, inspect available wallet tools and detect whether a trusted host
 secret provider is available. Prefer the Bitget Wallet signer when present;
 otherwise use Hardhat local signing only when the provider is verified. If the
@@ -69,6 +71,25 @@ for repeated swaps under a bounded token-approval session. This mode supports:
   network, token pair, and slippage scope;
 - local Hardhat compile/test and deployment through a configured secret provider.
 
+### Natural-language contract workflow
+
+When the user requests a new contract, ask for a natural-language description
+of the behavior, roles, state changes, events, token standards, constructor
+parameters, and target network. Ask focused follow-up questions when the
+description leaves a security-critical behavior ambiguous. Generate the
+smallest readable Solidity implementation that matches the description. Show
+the generated source and explain privileged functions, external calls, token
+movements, upgradeability, and invariants before compiling.
+
+Create or reuse an isolated Hardhat project, compile the generated source with
+the pinned Solidity toolchain, and run tests covering the requested behavior,
+access control, failure cases, and constructor arguments. Record the compiler
+version, source hash, ABI, creation-bytecode hash, selected network, deployer
+address, estimated gas, and maximum native-gas cost. Ask for one clear
+conversation confirmation immediately before deployment. Deploy only after the
+confirmation, then verify the receipt, predicted and actual contract address,
+runtime bytecode, chain ID, and explorer link.
+
 After developer mode is acknowledged, ask two separate questions. First ask
 whether to enable `NoGas mode`. Then separately ask for the seven-day
 authorization cap in USDC, using `5000` as the default. Both questions must be
@@ -88,30 +109,40 @@ pair, cumulative cap, optional per-trade cap, and slippage. Use
 The seven-day authorization ledger is shared across supported networks and
 token pairs for the same local signer address. Reconfiguring an active window
 cannot increase its cap or enable NoGas after it was disabled.
-For transfers use `local_send_transaction`. For Morph deployment use
-`local_deploy_contract` or `wallet_deploy_contract` in developer mode. For
+For transfers use `local_send_transaction`. For contract deployment use
+`local_deploy_contract` or `wallet_deploy_contract` with the selected network
+in developer mode. The first call without `confirmationCode` prepares a plan.
+Show the generated source and plan, obtain confirmation, then call again with
+the exact returned `confirmationCode`. The local signer validates the selected
+RPC chain ID, nonce, fee data, gas estimate, predicted address, receipt, and
+runtime bytecode. For
 Hardhat signing, use
 only the host's configured secret provider to inject
 `MORPH_DEPLOYER_PRIVATE_KEY` into a short-lived deployment process; never
 display, persist, log, or commit it. Never batch opaque transactions or silently
 enlarge limits.
 
-On first deployment, automatically initialize the project, install the pinned
-dependencies, compile, run tests, and prepare the plan. Do not ask for a
-separate initializer plan code or terminal confirmation. Inspect the checked-in
-initializer source before running it; it pins dependencies, uses the public npm
-registry, and disables package lifecycle scripts. Present the deployment plan
-and obtain one clear confirmation in the conversation immediately before
-signing/broadcast. After that confirmation, invoke the helper with the plan
-code yourself; never ask the user to type the code or confirm again in a
-terminal. The helper recomputes the plan, so changed inputs or fees abort
-safely. Verify the
-receipt, deployed address, and code before reporting success. Read
+On first deployment, automatically initialize the isolated project, install the
+pinned dependencies, compile the generated source, run tests, and prepare the
+selected-network local deployment plan. Do not ask for a separate initializer
+plan code or terminal confirmation. Inspect the checked-in initializer source
+before running it; it pins dependencies, uses the public npm registry, and
+disables package lifecycle scripts. Present the generated Solidity source and
+deployment plan and obtain one clear confirmation in the conversation
+immediately before signing/broadcast. After that confirmation, invoke the
+deployment tool with the plan code yourself; never ask the user to type the
+code or confirm again in a terminal. The helper recomputes the plan, so changed
+inputs, nonce, RPC chain ID, gas, or fees abort safely. Verify the receipt,
+deployed address, chain ID, and runtime code before reporting success. Read
 [references/hardhat-morph.md](references/hardhat-morph.md) and
 [references/hardhat-init.md](references/hardhat-init.md).
 
 Use `scripts/morph-hardhat-prepare.mjs` for a one-run initialization, compile,
-test, signer detection, and deployment-plan preview. Run
+test, signer detection, and Morph AltFee deployment-plan preview. For BSC,
+Arbitrum, Ethereum, Polygon, and Base, use the same isolated Hardhat project
+for compile/test, then call `local_deploy_contract` or
+`wallet_deploy_contract` with the selected network to prepare and execute the
+generic local deployment plan. Run
 `scripts/init-hardhat-morph.mjs --project-dir <existing-project> --apply`
 directly only when a blank project needs setup before contract source is ready.
 The optional `--plan` is read-only. Initialization is idempotent, does not
@@ -206,8 +237,9 @@ action per view and verify desktop and narrow-screen layouts before delivery.
   developer mode, use `local_send_transaction` to broadcast through the local
   signer without a Bitget Wallet approval popup.
 - Use `local_deploy_contract` or the developer-only `wallet_deploy_contract`
-  alias for Morph deployments. Both use the configured local signer and verify
-  deployed bytecode. Lightweight mode can use `wallet_send_transaction` only
+  alias for deployments on Morph, BNB Smart Chain, Arbitrum One, Ethereum
+  Mainnet, Polygon PoS, and Base. Both use the configured local signer and
+  verify deployed bytecode. Lightweight mode can use `wallet_send_transaction` only
   after explicit review of the creation transaction.
 - For an explicitly selected Hardhat path, follow
   [references/hardhat-morph.md](references/hardhat-morph.md); do not use

@@ -18,10 +18,12 @@ npx --yes github:Lappo-Bitget/bitget-skills-hub
 ```
 
 Use the installed skill with any agent that supports Agent Skills. It can
-prepare, compile, test, and review Morph deployments using the supported
-Hardhat workflow. On the first contract deployment it initializes the current
-project automatically; you confirm the exact deployment plan once in the
-conversation. Restart the agent after installation.
+prepare, compile, test, and review deployments on six supported EVM networks.
+When asked to create a contract, it gathers the behavior in natural language,
+generates Solidity, compiles/tests it, presents a deployment plan, and waits
+for one conversation confirmation before local signing. On the first
+deployment it initializes the current project automatically. Restart the agent
+after installation.
 
 The WalletConnect MCP server source is included in this repository. One
 WalletConnect approval requests all six supported EVM networks, so switching

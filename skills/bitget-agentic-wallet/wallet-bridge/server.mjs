@@ -13,7 +13,7 @@ import { resolveWalletConnectProxy } from './proxy.mjs';
 import { getSwapQuote as getNetworkSwapQuote, getNoGasOrder, submitNoGasOrder } from './evm-swap.mjs';
 import { randomUUID } from 'node:crypto';
 import { getNetwork, networkForChainId, NETWORK_CHAIN_IDS, NETWORK_KEYS, NETWORK_RPC_MAP, supportedNetworkSummary } from './networks.mjs';
-import { createLocalSigner, localSignerStatus, rpcAdapter, sendLocalTransaction, signLocalEip712 } from './local-signer.mjs';
+import { createLocalSigner, deployPlannedLocalContract, localSignerStatus, rpcAdapter, sendLocalTransaction, signLocalEip712 } from './local-signer.mjs';
 import { activateDeveloperAuthorization, getDeveloperAuthorization, reserveDeveloperAuthorizationSpend } from './developer-authorization.mjs';
 import { stablecoinAmountUsdcMicros } from './stablecoins.mjs';
 
@@ -737,23 +737,21 @@ server.registerTool('local_send_transaction', {
 
 server.registerTool('local_deploy_contract', {
   title: 'Deploy a contract with the local signer',
-  description: 'Sign and broadcast a contract-creation transaction with the local DPAPI-protected wallet on Morph Mainnet. No Bitget Wallet approval is requested.',
+  description: 'Prepare or execute a deployment with the local DPAPI-protected wallet on any supported EVM network. First call without confirmationCode to return the exact network, deployer, predicted address, bytecode hash, gas estimate, maximum native-gas cost, and one-use confirmation code. Show the plan and generated source to the user, obtain clear confirmation, then call again with the same inputs and confirmationCode. No Bitget Wallet approval is requested. Generate and compile the Solidity source from the user’s natural-language requirements before planning.',
   inputSchema: {
-    bytecode: z.string().regex(/^0x(?:[0-9a-fA-F]{2})+$/),
-    constructorData: z.string().regex(/^0x(?:[0-9a-fA-F]{2})*$/).default('0x'),
-    value: z.string().regex(/^(0x[0-9a-fA-F]+|[0-9]+)$/).default('0x0')
+    network: z.enum(NETWORK_KEYS).default(DEFAULT_NETWORK_KEY),
+    bytecode: z.string().max(1_000_000).regex(/^0x(?:[0-9a-fA-F]{2})+$/),
+    constructorData: z.string().max(1_000_000).regex(/^0x(?:[0-9a-fA-F]{2})*$/).default('0x'),
+    value: z.string().regex(/^(0x[0-9a-fA-F]+|[0-9]+)$/).default('0x0'),
+    confirmationCode: z.string().regex(/^EVM-DEPLOY-\d+-[0-9A-F]{8}$/).optional()
   }
-}, async ({ bytecode, constructorData, value }) => {
+}, async ({ network: networkKey, bytecode, constructorData, value, confirmationCode }) => {
   requireDeveloperSetup();
-  const signer = await createLocalSigner(getNetwork('morph'));
+  const network = getNetwork(networkKey);
+  const signer = await createLocalSigner(network);
   await currentDeveloperAuthorization(signer.address);
-  const transaction = { data: `${bytecode}${constructorData.slice(2)}`, value: BigInt(value) };
-  const submitted = await signer.wallet.sendTransaction(transaction);
-  const receipt = await submitted.wait();
-  if (!receipt || receipt.status !== 1 || !receipt.contractAddress) throw new Error(`Local contract deployment failed. Hash: ${submitted.hash}`);
-  const code = await signer.provider.getCode(receipt.contractAddress);
-  if (code === '0x') throw new Error(`Deployment receipt succeeded but no code exists at ${receipt.contractAddress}.`);
-  return textResult(JSON.stringify({ submitted: true, hash: submitted.hash, network: 'Morph Mainnet', chainId: 2818, from: signer.address, contractAddress: receipt.contractAddress, codeVerified: true, receipt, bitgetWalletApprovalRequired: false }));
+  const result = await deployPlannedLocalContract(signer, { bytecode, constructorData, value: BigInt(value) }, confirmationCode);
+  return textResult(JSON.stringify({ ...result, network: network.name, networkKey, chainId: network.chainId, from: signer.address, bitgetWalletApprovalRequired: false }));
 });
 
 async function getSwapQuote(quoteId, address) {
@@ -952,26 +950,24 @@ server.registerTool('swap_execute', {
 
 server.registerTool('wallet_deploy_contract', {
   title: 'Deploy a contract with the local signer',
-  description: 'Developer-mode alias for a Morph Mainnet contract deployment through the configured local signer. Lightweight mode must use wallet_send_transaction with explicit review if a deployment is requested.',
+  description: 'Developer-mode alias for local_deploy_contract. Prepare first without confirmationCode, show the generated Solidity source and deployment plan, obtain explicit conversation confirmation, then call again with the exact confirmationCode. Supports all configured EVM networks.',
   inputSchema: {
-    bytecode: z.string().regex(/^0x(?:[0-9a-fA-F]{2})+$/),
-    constructorData: z.string().regex(/^0x(?:[0-9a-fA-F]{2})*$/).default('0x'),
+    network: z.enum(NETWORK_KEYS).default(DEFAULT_NETWORK_KEY),
+    bytecode: z.string().max(1_000_000).regex(/^0x(?:[0-9a-fA-F]{2})+$/),
+    constructorData: z.string().max(1_000_000).regex(/^0x(?:[0-9a-fA-F]{2})*$/).default('0x'),
     value: z.string().regex(/^(0x[0-9a-fA-F]+|[0-9]+)$/).default('0x0'),
     feeTokenID: z.string().regex(/^0x[0-9a-fA-F]+$/).optional(),
-    feeLimit: z.string().regex(/^0x[0-9a-fA-F]+$/).optional()
+    feeLimit: z.string().regex(/^0x[0-9a-fA-F]+$/).optional(),
+    confirmationCode: z.string().regex(/^EVM-DEPLOY-\d+-[0-9A-F]{8}$/).optional()
   }
-}, async ({ bytecode, constructorData, value, feeTokenID, feeLimit }) => {
+}, async ({ network: networkKey, bytecode, constructorData, value, feeTokenID, feeLimit, confirmationCode }) => {
   requireDeveloperSetup();
   if (feeTokenID || feeLimit) throw new Error('The local signer deployment path does not support Bitget fee-token fields.');
-  const signer = await createLocalSigner(getNetwork('morph'));
+  const network = getNetwork(networkKey);
+  const signer = await createLocalSigner(network);
   await currentDeveloperAuthorization(signer.address);
-  const tx = { data: `${bytecode}${constructorData.slice(2)}`, value: BigInt(value) };
-  const submitted = await signer.wallet.sendTransaction(tx);
-  const receipt = await submitted.wait();
-  if (!receipt || receipt.status !== 1 || !receipt.contractAddress) throw new Error(`Local contract deployment failed. Hash: ${submitted.hash}`);
-  const code = await signer.provider.getCode(receipt.contractAddress);
-  if (code === '0x') throw new Error(`Deployment receipt succeeded but no code exists at ${receipt.contractAddress}.`);
-  return textResult(JSON.stringify({ submitted: true, hash: submitted.hash, network: 'Morph Mainnet', chainId: 2818, from: signer.address, contractAddress: receipt.contractAddress, codeVerified: true, receipt, bitgetWalletApprovalRequired: false }));
+  const result = await deployPlannedLocalContract(signer, { bytecode, constructorData, value: BigInt(value) }, confirmationCode);
+  return textResult(JSON.stringify({ submitted: true, ...result, network: network.name, networkKey, chainId: network.chainId, from: signer.address, bitgetWalletApprovalRequired: false }));
 });
 
 const transport = new StdioServerTransport();
